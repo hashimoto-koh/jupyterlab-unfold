@@ -16,6 +16,8 @@ The original upstream repository intentionally disables the display of `Last Mod
    - Adds an `Enable Unfold` (`enabled`) setting in Settings → Unfold File Tree Browser. When disabled, JupyterLab falls back to the standard File Browser without needing to uninstall the extension (requires reload).
 3. **Smooth Tree Navigation & Synchronization**:
    - Fixes race conditions and icon/tree desynchronization when opening and collapsing directories.
+4. **Selection of the Current Document**:
+   - When JupyterLab's standard `Navigate to current folder` File Browser setting is enabled, switching tabs also selects the document in the tree, without moving the focus or changing the side panel.
 
 ## Requirements
 

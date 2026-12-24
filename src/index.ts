@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/ban-ts-comment */
 
 import {
+  ILabShell,
   JupyterFrontEnd,
   JupyterFrontEndPlugin,
   JupyterLab
@@ -35,14 +36,15 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
   id: 'jupyterlab-unfold:FileBrowserFactory',
   provides: IFileBrowserFactory,
   requires: [IDocumentManager, ITranslator, ISettingRegistry],
-  optional: [IStateDB, JupyterLab.IInfo],
+  optional: [IStateDB, JupyterLab.IInfo, ILabShell],
   activate: async (
     app: JupyterFrontEnd,
     docManager: IDocumentManager,
     translator: ITranslator,
     settings: ISettingRegistry,
     state: IStateDB | null,
-    info: JupyterLab.IInfo | null
+    info: JupyterLab.IInfo | null,
+    labShell: ILabShell | null
   ): Promise<IFileBrowserFactory> => {
     const setting = await settings.load(SETTINGS_ID);
     const enabled = (setting.get('enabled').composite as boolean) ?? true;
@@ -100,6 +102,25 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
       setting.changed.connect(() => {
         widget.listing.singleClickToUnfold = setting.get('singleClickToUnfold')
           .composite as boolean;
+      });
+
+      // JupyterLab only opens the directory of the current document when
+      // "Navigate to current folder" is enabled: select the document too.
+      void Promise.all([app.restored, model.restored]).then(() => {
+        if (widget.isDisposed) {
+          return;
+        }
+        labShell?.currentChanged.connect((_, { newValue }) => {
+          const path =
+            widget.navigateToCurrentDirectory && newValue
+              ? docManager.contextForWidget(newValue)?.path
+              : undefined;
+          if (path) {
+            widget.selectItemByPath(path).catch(error => {
+              console.warn(`Failed to select ${path}`, error);
+            });
+          }
+        }, widget);
       });
 
       // check the url in iframe and open

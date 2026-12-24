@@ -436,6 +436,65 @@ export class DirTreeListing extends DirListing {
     return items.find(item => item.path === path);
   }
 
+  /**
+   * Whether the name of an item is being edited.
+   */
+  get isRenaming(): boolean {
+    // @ts-ignore
+    return this._editNode.parentNode !== null;
+  }
+
+  /**
+   * Whether an item is in the list.
+   */
+  hasItem(path: string): boolean {
+    return this._indexOfPath(path) !== -1;
+  }
+
+  /**
+   * Select an item and make it visible, without moving the focus.
+   *
+   * @param path - The path of the item. Nothing happens if it is not in the
+   * list, and the selection does not change if it already includes the item.
+   */
+  selectItemByPath(path: string): void {
+    const index = this._indexOfPath(path);
+    if (index === -1) {
+      return;
+    }
+    if (!this.selection[path]) {
+      // @ts-ignore
+      this._selectItem(index, false, false);
+    }
+    this._scrollToPath(path);
+  }
+
+  /**
+   * A message handler invoked on an `'after-show'` message.
+   */
+  protected onAfterShow(msg: Message): void {
+    super.onAfterShow(msg);
+    if (this._pendingScroll !== null) {
+      this._scrollToPath(this._pendingScroll);
+    }
+  }
+
+  private _scrollToPath(path: string): void {
+    // A hidden widget cannot scroll: wait until it is shown.
+    this._pendingScroll = this.isVisible ? null : path;
+    if (!this.isVisible) {
+      return;
+    }
+    MessageLoop.sendMessage(this, Widget.Msg.UpdateRequest);
+    // @ts-ignore
+    const node = this._items[this._indexOfPath(path)];
+    if (node) {
+      ElementExt.scrollIntoViewIfNeeded(this.contentNode, node);
+    }
+  }
+
+  private _pendingScroll: string | null = null;
+
   private _indexOfPath(path: string): number {
     // @ts-ignore
     const items: Contents.IModel[] = this._sortedItems;
@@ -878,7 +937,7 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
    * Open a directory and its parents.
    *
    * @param path - The path to the directory. The whole tree is refreshed if it
-   * is the root directory or `'.'`.
+   * is `'.'`.
    *
    * @returns A promise that resolves when the items are up to date.
    *
@@ -889,14 +948,12 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
     if (path === '.') {
       return this._refreshAll();
     }
+    const navigation = ++this._lastNavigation;
     const directory = this._directoryKey(path);
-    if (directory === this._rootKey) {
-      this.path = this.rootPath;
-      return this._refreshAll();
-    }
+    const isRoot = directory === this._rootKey;
 
     let parent = this._rootKey;
-    for (const child of this._parents(directory)) {
+    for (const child of isRoot ? [] : this._parents(directory)) {
       if (!this._hasDirectory(parent, child)) {
         // It may be missing because it is new.
         await this._fetchDirectory(parent);
@@ -908,9 +965,10 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
       parent = child;
     }
     try {
-      await this._fetchOpenDirectories(parent);
-      if (parent === directory) {
-        this.path = '/' + directory;
+      await this._fetchOpenDirectories(parent, true);
+      // Ignore a slow navigation if there is a more recent one.
+      if (parent === directory && navigation === this._lastNavigation) {
+        this.path = isRoot ? this.rootPath : '/' + directory;
       }
     } catch (error) {
       if (!this._children.has(parent)) {
@@ -1188,13 +1246,22 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
 
   /**
    * Fetch a directory and the open directories in it.
+   *
+   * @param directory - The directory to fetch.
+   * @param onlyMissing - Whether to skip the directories in it whose content is
+   * known.
    */
-  private async _fetchOpenDirectories(directory: string): Promise<void> {
+  private async _fetchOpenDirectories(
+    directory: string,
+    onlyMissing = false
+  ): Promise<void> {
     const fetched = new Set<string>();
     while (!this.isDisposed) {
       // The content of a directory can reveal other open directories.
       const directories = this._openDirectories(directory).filter(
-        path => !fetched.has(path)
+        path =>
+          !fetched.has(path) &&
+          !(onlyMissing && path !== directory && this._children.has(path))
       );
       if (directories.length === 0) {
         return;
@@ -1421,6 +1488,7 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
   private _canSave = false;
   private _savedOpenState: string | null = null;
   private _skipFetch = false;
+  private _lastNavigation = 0;
   private _sortOptions = { notebooksFirst: false, naturally: true };
   private _isPolling = false;
 
@@ -1477,6 +1545,40 @@ export class FileTreeBrowser extends FileBrowser {
     await this.model.reveal(this.model.path);
     return super.createNewFile(options);
   }
+
+  /**
+   * Select a file and make it visible, opening its parents if needed.
+   *
+   * #### Notes
+   * This moves neither the focus nor the side panel, unlike the command to show
+   * a file in the file browser.
+   *
+   * @param path - The path of the file, including the name of its drive.
+   */
+  async selectItemByPath(path: string): Promise<void> {
+    const { model, listing } = this;
+    const { contents } = model.manager.services;
+    if (contents.driveName(path) !== model.driveName || listing.isRenaming) {
+      return;
+    }
+
+    const selection = ++this._lastSelection;
+    const directory = PathExt.dirname(path);
+    if (listing.hasItem(path)) {
+      model.path = directory ? '/' + directory : model.rootPath;
+    } else {
+      await model.cd('/' + PathExt.dirname(contents.localPath(path)));
+    }
+    if (
+      selection === this._lastSelection &&
+      !this.isDisposed &&
+      !listing.isRenaming
+    ) {
+      listing.selectItemByPath(path);
+    }
+  }
+
+  private _lastSelection = 0;
 
   protected createDirListing(options: DirListing.IOptions): DirListing {
     // @ts-ignore: _onPathChanged is private upstream, need to change this

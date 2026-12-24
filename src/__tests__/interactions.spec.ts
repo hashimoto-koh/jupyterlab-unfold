@@ -1,5 +1,6 @@
 import { Dialog } from '@jupyterlab/apputils';
 import { MimeData } from '@lumino/coreutils';
+import { ElementExt } from '@lumino/domutils';
 import { MessageLoop } from '@lumino/messaging';
 import { Widget } from '@lumino/widgets';
 import { DirTreeListing, FileTreeBrowser } from '../unfold';
@@ -243,6 +244,108 @@ describe('Interactions with the tree', () => {
       await model.cd('/missing');
       expect(model.path).toBe(path);
     });
+  });
+
+  describe('selection of the current document', () => {
+    const tree = () => ({
+      '': ['a/', 'b/', 'same'],
+      a: ['c/', 'same', 'x'],
+      'a/c': ['same'],
+      b: ['same']
+    });
+
+    it('should not fetch anything when the file is visible', async () => {
+      const { model, requests } = await create(tree(), ['a', 'b']);
+      requests.length = 0;
+      for (const path of ['b/same', 'same', 'a/same']) {
+        await browser.selectItemByPath(path);
+        expect(selected()).toEqual([path]);
+      }
+      expect(model.path).toBe('/a');
+      await browser.selectItemByPath('same');
+      expect(model.path).toBe(model.rootPath);
+      expect(requests).toEqual([]);
+    });
+
+    it('should open the parents of the file', async () => {
+      const { model } = await create(tree());
+      await browser.selectItemByPath('a/c/same');
+      expect(selected()).toEqual(['a/c/same']);
+      expect(model.path).toBe('/a/c');
+      expect(model.isOpen('b')).toBe(false);
+    });
+
+    it('should not move the focus', async () => {
+      await create(tree(), ['a']);
+      const input = document.createElement('input');
+      document.body.appendChild(input);
+      input.focus();
+      await browser.selectItemByPath('a/c/same');
+      await browser.selectItemByPath('a/x');
+      MessageLoop.flush();
+      expect(document.activeElement).toBe(input);
+      input.remove();
+    });
+
+    it('should keep a selection that includes the file', async () => {
+      await create(tree(), ['a']);
+      await click(row('a/x'));
+      await click(row('same'), { ctrlKey: true });
+      await browser.selectItemByPath('a/x');
+      expect(selected()).toEqual(['a/x', 'same']);
+    });
+
+    it('should follow the last document when switching quickly', async () => {
+      const { model, server } = await create(tree());
+      server.latency = 30;
+      const slow = browser.selectItemByPath('a/c/same');
+      server.latency = 0;
+      await browser.selectItemByPath('b/same');
+      await slow;
+      expect(selected()).toEqual(['b/same']);
+      expect(model.path).toBe('/b');
+    });
+
+    it('should do nothing for missing files and during a rename', async () => {
+      const { model } = await create(tree(), ['a']);
+      await click(row('a/x'));
+      await browser.selectItemByPath('a/missing');
+      expect(selected()).toEqual(['a/x']);
+
+      const done = listing.rename();
+      await sleep(20);
+      await browser.selectItemByPath('b/same');
+      expect(selected()).toEqual(['a/x']);
+      expect(model.isOpen('b')).toBe(false);
+      (listing as any)._editNode.blur();
+      await done;
+    });
+
+    it('should scroll to the file once the browser is shown', async () => {
+      await create(tree(), ['a']);
+      const scroll = jest
+        .spyOn(ElementExt, 'scrollIntoViewIfNeeded')
+        .mockImplementation(() => undefined);
+      browser.hide();
+      await browser.selectItemByPath('a/x');
+      expect(selected()).toEqual(['a/x']);
+      expect(scroll).not.toHaveBeenCalled();
+      browser.show();
+      expect(scroll).toHaveBeenCalledWith(listing.contentNode, row('a/x'));
+      scroll.mockClear();
+      browser.hide();
+      browser.show();
+      expect(scroll).not.toHaveBeenCalled();
+      scroll.mockRestore();
+    });
+  });
+
+  it('should only fetch the root directory to go to it', async () => {
+    const { model, requests } = await create({ '': ['a/'], a: ['x'] }, ['a']);
+    requests.length = 0;
+    await model.cd('/');
+    expect(requests).toEqual(['']);
+    expect(paths()).toEqual(['a', 'a/x']);
   });
 
   it('should scroll while dragging, and have no header', async () => {
