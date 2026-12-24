@@ -8,7 +8,7 @@ import { ElementExt } from '@lumino/domutils';
 
 import { PromiseDelegate, ReadonlyJSONObject } from '@lumino/coreutils';
 
-import { MessageLoop } from '@lumino/messaging';
+import { Message, MessageLoop } from '@lumino/messaging';
 
 import { Signal } from '@lumino/signaling';
 
@@ -45,6 +45,16 @@ import folderOpenSvgstr from '../style/icons/folder-open.svg';
  * The class name added to drop targets.
  */
 const DROP_TARGET_CLASS = 'jp-mod-dropTarget';
+
+/**
+ * The class name added to the items.
+ */
+const ITEM_CLASS = 'jp-DirListing-item';
+
+/**
+ * The class name added to the vertical bars showing the depth of an item.
+ */
+const VBAR_CLASS = 'jp-DirListing-vbar';
 
 /**
  * The mime type for a contents drag object.
@@ -179,8 +189,12 @@ export class FileTreeRenderer extends DirListing.Renderer {
       ...args
     );
 
-    if (model.type === 'directory') {
-      const icon = isOpenDir ? folderOpenIcon : folderIcon;
+    // The base class does not update the icon if nothing else changes.
+    const icon = isOpenDir ? folderOpenIcon : folderIcon;
+    if (model.type !== 'directory') {
+      this._directoryIcons.delete(node);
+    } else if (this._directoryIcons.get(node) !== icon) {
+      this._directoryIcons.set(node, icon);
       requestAnimationFrame(() => {
         const iconContainer = DOMUtils.findElement(
           node,
@@ -196,18 +210,18 @@ export class FileTreeRenderer extends DirListing.Renderer {
       });
     }
 
-    // Removing old vbars
-    while (
-      node.firstChild !== null &&
-      (node.firstChild as HTMLElement).classList.contains('jp-DirListing-vbar')
-    ) {
-      node.removeChild(node.firstChild);
+    // Add or remove vbars to match the depth
+    const depth = model.path.split('/').length - 1;
+    let count = 0;
+    while (node.children[count]?.classList.contains(VBAR_CLASS)) {
+      count++;
     }
-
-    // Adding vbars for subdirs
-    for (let n = 0; n < model.path.split('/').length - 1; n++) {
+    for (; count > depth; count--) {
+      node.removeChild(node.children[0]);
+    }
+    for (; count < depth; count++) {
       const vbar = document.createElement('div');
-      vbar.classList.add('jp-DirListing-vbar');
+      vbar.classList.add(VBAR_CLASS);
       node.insertBefore(vbar, node.firstChild);
     }
 
@@ -219,21 +233,18 @@ export class FileTreeRenderer extends DirListing.Renderer {
     const modified = DOMUtils.findElement(node, 'jp-DirListing-itemModified');
     const created = DOMUtils.findElement(node, 'jp-DirListing-itemCreated');
 
-    let lastElement: HTMLElement | null = nameColumn;
-    if (fileSize && lastElement && fileSize.parentElement === node) {
-      lastElement.insertAdjacentElement('afterend', fileSize);
-      lastElement = fileSize;
-    }
-    if (modified && lastElement && modified.parentElement === node) {
-      lastElement.insertAdjacentElement('afterend', modified);
-      lastElement = modified;
-    }
-    if (created && lastElement && created.parentElement === node) {
-      lastElement.insertAdjacentElement('afterend', created);
-      lastElement = created;
+    let previous = nameColumn;
+    for (const column of [fileSize, modified, created]) {
+      if (previous && column?.parentElement === node) {
+        if (previous.nextElementSibling !== column) {
+          previous.insertAdjacentElement('afterend', column);
+        }
+        previous = column;
+      }
     }
   }
 
+  private _directoryIcons = new WeakMap<HTMLElement, LabIcon>();
   private model: FilterFileTreeBrowserModel;
 }
 
@@ -253,6 +264,82 @@ export class DirTreeListing extends DirListing {
     super.setColumnVisibility(name, visible);
     this.update();
   }
+
+  /**
+   * A handler invoked on an `'update-request'` message.
+   */
+  protected onUpdateRequest(msg: Message): void {
+    const lostFocus = this._matchNodes();
+    super.onUpdateRequest(msg);
+    this._nodePaths = Array.from(this.sortedItems(), item => item.path);
+    if (lostFocus) {
+      // @ts-ignore
+      this._focusItem(this._focusIndex);
+    }
+  }
+
+  /**
+   * Insert and remove nodes so that each item keeps its node.
+   *
+   * The base class assigns the nodes by index: all the items below an opened
+   * directory would be rendered again.
+   *
+   * @returns Whether the focused node was removed.
+   */
+  private _matchNodes(): boolean {
+    // @ts-ignore
+    const nodes: HTMLElement[] = this._items;
+    if (nodes.length === 0 || nodes.length !== this._nodePaths.length) {
+      return false;
+    }
+
+    const items = Array.from(this.sortedItems());
+    const oldIndices = new Map(this._nodePaths.map((path, i) => [path, i]));
+    const kept = items.map(item => oldIndices.get(item.path));
+    const keptIndices = kept.filter((i): i is number => i !== undefined);
+    if (keptIndices.some((index, i) => i > 0 && index < keptIndices[i - 1])) {
+      // Moving nodes would remove the focus from the name editor: let the base
+      // class handle a new order.
+      return false;
+    }
+
+    const isKept = new Set(keptIndices);
+    const removed = nodes.filter((_, i) => !isKept.has(i));
+    const lostFocus = removed.some(node =>
+      node.contains(document.activeElement)
+    );
+    removed.forEach(node => node.remove());
+
+    const content = this.contentNode;
+    let next = content.firstChild;
+    const newNodes = kept.map(index => {
+      if (index !== undefined) {
+        next = nodes[index].nextSibling;
+        return nodes[index];
+      }
+      const node = this.renderer.createItemNode(
+        // @ts-ignore
+        this._hiddenColumns,
+        // @ts-ignore
+        this._columnSizes
+      );
+      node.classList.add(ITEM_CLASS);
+      content.insertBefore(node, next);
+      return node;
+    });
+    nodes.splice(0, nodes.length, ...newNodes);
+
+    // The focus stays on the same item.
+    // @ts-ignore
+    const focusIndex = this._indexOfPath(this._focusPath);
+    if (focusIndex !== -1) {
+      // @ts-ignore
+      this._focusIndex = focusIndex;
+    }
+    return lostFocus;
+  }
+
+  private _nodePaths: string[] = [];
 
   set singleClickToUnfold(value: boolean) {
     this._singleClickToUnfold = value;
