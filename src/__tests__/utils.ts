@@ -31,12 +31,29 @@ export function createModel(
     return [path.slice(0, Math.max(i, 0)), path.slice(i + 1)];
   };
 
+  /** The paths of the uploaded files. */
+  const uploads: string[] = [];
+
   const contents = {
     fileChanged,
+    save: async (path: string) => {
+      uploads.push(path);
+      return { path };
+    },
     localPath: strip,
     driveName: () => '',
-    get: async (path: string): Promise<Partial<Contents.IModel>> => {
+    get: async (
+      path: string,
+      options?: Contents.IFetchOptions
+    ): Promise<Partial<Contents.IModel>> => {
       const dir = strip(path);
+      if (options?.content === false) {
+        const [parent, name] = split(dir);
+        if (!tree[parent]?.includes(name)) {
+          throw new Error(`404 ${path}`);
+        }
+        return { path };
+      }
       requests.push(dir);
       // The content is the one at the time of the request.
       const entries = tree[dir] && [...tree[dir]];
@@ -58,7 +75,11 @@ export function createModel(
           return {
             name,
             path: join(dir, name),
-            type: entry.endsWith('/') ? 'directory' : 'file',
+            type: entry.endsWith('/')
+              ? 'directory'
+              : name.endsWith('.ipynb')
+              ? 'notebook'
+              : 'file',
             created: '2026-08-20T00:00:00Z',
             last_modified: '2026-08-27T00:00:00Z',
             size: 1,
@@ -104,6 +125,7 @@ export function createModel(
       });
       return {};
     }),
+    copy: jest.fn(async (path: string, directory: string) => ({})),
     deleteFile: jest.fn(async (path: string) => {
       const [dir, name] = split(path);
       tree[dir] = tree[dir].filter(entry => entry.replace(/\/$/, '') !== name);
@@ -137,5 +159,14 @@ export function createModel(
     refreshInterval,
     state: state as any
   });
-  return { model, manager, renamed, requests, failures, server, state };
+  return {
+    model,
+    manager,
+    renamed,
+    requests,
+    uploads,
+    failures,
+    server,
+    state
+  };
 }

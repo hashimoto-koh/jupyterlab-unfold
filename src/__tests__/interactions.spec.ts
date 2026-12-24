@@ -1,0 +1,253 @@
+import { Dialog } from '@jupyterlab/apputils';
+import { MimeData } from '@lumino/coreutils';
+import { MessageLoop } from '@lumino/messaging';
+import { Widget } from '@lumino/widgets';
+import { DirTreeListing, FileTreeBrowser } from '../unfold';
+import { createModel, sleep } from './utils';
+
+describe('Interactions with the tree', () => {
+  let browser: FileTreeBrowser;
+  let listing: DirTreeListing;
+
+  async function create(
+    tree: { [path: string]: string[] },
+    open: string[] = []
+  ) {
+    const context = createModel(tree);
+    browser = new FileTreeBrowser({
+      id: 'test',
+      model: context.model,
+      restore: false
+    } as any);
+    listing = browser.listing;
+    Widget.attach(browser, document.body);
+    await context.model.refresh();
+    for (const dir of open) {
+      await context.model.toggle(dir);
+    }
+    MessageLoop.flush();
+    await sleep(30);
+    return context;
+  }
+
+  afterEach(() => browser.dispose());
+
+  const paths = () => Array.from(listing.sortedItems(), item => item.path);
+  const selected = () =>
+    Array.from(listing.selectedItems(), item => item.path).sort();
+  const row = (path: string): HTMLElement =>
+    (listing as any)._items[paths().indexOf(path)];
+
+  async function click(node: HTMLElement, options: MouseEventInit = {}) {
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+      node.dispatchEvent(
+        new MouseEvent(type, { bubbles: true, cancelable: true, ...options })
+      );
+    }
+    await sleep(10);
+    MessageLoop.flush();
+  }
+
+  const doubleClick = (node: HTMLElement, options: MouseEventInit = {}) =>
+    node.dispatchEvent(
+      new MouseEvent('dblclick', {
+        bubbles: true,
+        cancelable: true,
+        ...options
+      })
+    );
+
+  describe('click', () => {
+    const tree = () => ({ '': ['a/', 'b/', 'f'], a: ['x'], b: ['y'] });
+
+    it.each([['ctrlKey'], ['shiftKey']])(
+      'should only change the selection with %s',
+      async modifier => {
+        const { model } = await create(tree());
+        await click(row('a'));
+        expect(model.isOpen('a')).toBe(true);
+        await click(row('a'));
+        expect(model.isOpen('a')).toBe(false);
+
+        await click(row('b'), { [modifier]: true });
+        expect(selected()).toEqual(['a', 'b']);
+        expect(paths()).toEqual(['a', 'b', 'f']);
+        doubleClick(row('b'), { [modifier]: true });
+        await sleep(10);
+        expect(paths()).toEqual(['a', 'b', 'f']);
+      }
+    );
+
+    it('should not open directories when clicking in the name editor', async () => {
+      const { model, renamed } = await create(tree());
+      (listing as any)._selectItem(0, false, true);
+      const done = listing.rename();
+      await sleep(20);
+      const input: HTMLInputElement = (listing as any)._editNode;
+      expect(row('a').contains(input)).toBe(true);
+
+      await click(input);
+      await click(input);
+      doubleClick(input);
+      await sleep(10);
+      expect(model.isOpen('a')).toBe(false);
+      expect(document.activeElement).toBe(input);
+
+      input.value = 'z';
+      input.blur();
+      await done;
+      expect(renamed).toEqual([['a', 'z']]);
+    });
+  });
+
+  describe('drop', () => {
+    function drop(paths: string[], target: string, ctrlKey = false) {
+      const mimeData = new MimeData();
+      mimeData.setData('application/x-jupyter-icontents', paths);
+      const node = row(target);
+      node.classList.add('jp-mod-dropTarget');
+      const event = new MouseEvent('lm-drop', { bubbles: true, ctrlKey });
+      Object.assign(event, { mimeData, proposedAction: 'move' });
+      node.dispatchEvent(event);
+      return sleep(10);
+    }
+
+    it('should not move or copy a directory into itself', async () => {
+      const { manager, renamed } = await create(
+        { '': ['a/', 'ab/'], a: ['b/'], 'a/b': ['x'], ab: [] },
+        ['a', 'a/b']
+      );
+      for (const target of ['a', 'a/b', 'a/b/x']) {
+        await drop(['a'], target);
+        await drop(['a'], target, true);
+      }
+      expect(renamed).toEqual([]);
+      expect(manager.copy).not.toHaveBeenCalled();
+
+      // The name of another directory can start with the same characters.
+      await drop(['a'], 'ab');
+      expect(renamed).toEqual([['a', 'ab/a']]);
+    });
+  });
+
+  describe('upload', () => {
+    const file = () => new File(['x'], 'new.txt');
+
+    // The files of the test environment cannot be read by its `FileReader`.
+    const { FileReader } = window;
+    beforeEach(() => {
+      window.FileReader = class {
+        result = 'data:text/plain;base64,eA==';
+        onload: () => void = () => undefined;
+        readAsDataURL() {
+          setTimeout(() => this.onload());
+        }
+      } as any;
+    });
+    afterEach(() => {
+      window.FileReader = FileReader;
+    });
+
+    it('should upload to the current directory', async () => {
+      const { model, uploads } = await create({ '': ['a/'], a: ['x'] });
+      await model.upload(file());
+      await click(row('a'));
+      await model.upload(file());
+      await model.upload(file(), '');
+      await model.upload(file(), '/a');
+      expect(uploads).toEqual(['new.txt', 'a/new.txt', 'new.txt', 'a/new.txt']);
+    });
+
+    it('should ask before overwriting a file of the directory', async () => {
+      const { model, uploads } = await create({
+        '': ['a/', 'new.txt'],
+        a: ['new.txt'],
+        b: []
+      });
+      const launch = jest
+        .spyOn(Dialog.prototype, 'launch')
+        .mockResolvedValue({ button: { accept: false } } as any);
+      try {
+        await expect(model.upload(file(), '/a')).rejects.toBe(
+          'File not uploaded'
+        );
+        await expect(model.upload(file(), '')).rejects.toBe(
+          'File not uploaded'
+        );
+        expect(launch).toHaveBeenCalledTimes(2);
+        await model.upload(file(), '/b');
+        expect(launch).toHaveBeenCalledTimes(2);
+      } finally {
+        launch.mockRestore();
+      }
+      expect(uploads).toEqual(['b/new.txt']);
+    });
+  });
+
+  describe('sort', () => {
+    it('should follow the settings of the file browser', async () => {
+      const { requests } = await create(
+        {
+          '': ['d10/', 'd2/', 'f10', 'F1', 'f2', 'z.ipynb'],
+          d2: ['b10', 'b9', 'c.ipynb']
+        },
+        ['d2']
+      );
+      requests.length = 0;
+      expect(paths()).toEqual(
+        'd2 d2/b9 d2/b10 d2/c.ipynb d10 F1 f2 f10 z.ipynb'.split(' ')
+      );
+
+      browser.sortNotebooksFirst = true;
+      expect(paths()).toEqual(
+        'd2 d2/c.ipynb d2/b9 d2/b10 d10 z.ipynb F1 f2 f10'.split(' ')
+      );
+
+      browser.sortFileNamesNaturally = false;
+      expect(paths()).toEqual(
+        'd10 d2 d2/c.ipynb d2/b10 d2/b9 z.ipynb F1 f10 f2'.split(' ')
+      );
+      expect(requests).toEqual([]);
+    });
+  });
+
+  describe('navigation', () => {
+    const tree = () => ({
+      '': ['a/', 'b/', 'same'],
+      a: ['same'],
+      b: ['same']
+    });
+
+    it('should select the item of the directory it goes to', async () => {
+      const { model } = await create(tree(), ['a']);
+      await model.cd('/b');
+      expect(model.path).toBe('/b');
+      await browser.selectItemByName('same');
+      expect(selected()).toEqual(['b/same']);
+
+      // The automatic refresh does not change the current directory.
+      await model.cd('.');
+      expect(model.path).toBe('/b');
+
+      await model.cd('/');
+      browser.clearSelectedItems();
+      await browser.selectItemByName('same');
+      expect(selected()).toEqual(['same']);
+    });
+
+    it('should keep the current directory on failure', async () => {
+      const { model, failures } = await create(tree());
+      const path = model.path;
+      failures.b = 403;
+      await expect(model.cd('/b')).rejects.toThrow('403');
+      await model.cd('/missing');
+      expect(model.path).toBe(path);
+    });
+  });
+
+  it('should scroll while dragging, and have no header', async () => {
+    await create({ '': ['a'] });
+    expect(listing.contentNode.getAttribute('data-lm-dragscroll')).toBe('true');
+    expect(listing.node.querySelector('.jp-DirListing-header')).toBeNull();
+  });
+});

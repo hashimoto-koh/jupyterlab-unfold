@@ -2,7 +2,8 @@
 
 import {
   JupyterFrontEnd,
-  JupyterFrontEndPlugin
+  JupyterFrontEndPlugin,
+  JupyterLab
 } from '@jupyterlab/application';
 
 import {
@@ -34,13 +35,14 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
   id: 'jupyterlab-unfold:FileBrowserFactory',
   provides: IFileBrowserFactory,
   requires: [IDocumentManager, ITranslator, ISettingRegistry],
-  optional: [IStateDB],
+  optional: [IStateDB, JupyterLab.IInfo],
   activate: async (
     app: JupyterFrontEnd,
     docManager: IDocumentManager,
     translator: ITranslator,
     settings: ISettingRegistry,
-    state: IStateDB | null
+    state: IStateDB | null,
+    info: JupyterLab.IInfo | null
   ): Promise<IFileBrowserFactory> => {
     const setting = await settings.load(SETTINGS_ID);
     const enabled = (setting.get('enabled').composite as boolean) ?? true;
@@ -55,20 +57,26 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
           ? undefined
           : options.state || state || undefined;
 
+      const modelOptions: FilterFileBrowserModel.IOptions = {
+        translator: translator,
+        auto: options.auto ?? true,
+        manager: docManager,
+        driveName: options.driveName || '',
+        refreshInterval: options.refreshInterval,
+        refreshStandby: () => (info && !info.isConnected) || 'when-hidden',
+        state: stateObj,
+        allowFileUploads: options.allowFileUploads ?? true
+      };
+
       if (!enabled) {
-        const model = new FilterFileBrowserModel({
-          translator: translator,
-          auto: options.auto ?? true,
-          manager: docManager,
-          driveName: options.driveName || '',
-          refreshInterval: options.refreshInterval,
-          state: stateObj
-        });
+        const model = new FilterFileBrowserModel(modelOptions);
         const widget = new FileBrowser({
           id,
           model,
           restore: options.restore,
-          translator
+          translator,
+          state: stateObj,
+          renderer: options.renderer
         });
 
         // Track the newly created file browser.
@@ -77,14 +85,7 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
         return widget;
       }
 
-      const model = new FilterFileTreeBrowserModel({
-        translator: translator,
-        auto: options.auto ?? true,
-        manager: docManager,
-        driveName: options.driveName || '',
-        refreshInterval: options.refreshInterval,
-        state: stateObj
-      });
+      const model = new FilterFileTreeBrowserModel(modelOptions);
       const widget = new FileTreeBrowser({
         id,
         model,
@@ -102,16 +103,25 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
       });
 
       // check the url in iframe and open
-      app.restored.then(async () => {
-        const windowPathname = window.location.pathname;
-        const treeIndex = windowPathname.indexOf('/tree/');
-        let path = windowPathname.substring(treeIndex + '/tree/'.length);
-        path = decodeURIComponent(path);
-        const content = await app.serviceManager.contents.get(path);
-        if (content.type !== 'directory') {
-          docManager.open(path);
-        }
-      });
+      const { pathname } = window.location;
+      const treeIndex = pathname.indexOf('/tree/');
+      if (treeIndex !== -1) {
+        app.restored
+          .then(async () => {
+            const path = decodeURIComponent(
+              pathname.substring(treeIndex + '/tree/'.length)
+            );
+            const { type } = await app.serviceManager.contents.get(path, {
+              content: false
+            });
+            if (type !== 'directory') {
+              docManager.openOrReveal(path);
+            }
+          })
+          .catch(error => {
+            console.warn('Failed to open the path of the URL', error);
+          });
+      }
 
       // Track the newly created file browser.
       void tracker.add(widget as any);

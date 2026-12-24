@@ -72,6 +72,13 @@ export const folderOpenIcon = new LabIcon({
 });
 
 /**
+ * Whether a click is meant to change the selection.
+ */
+function hasModifier(event: MouseEvent): boolean {
+  return event.ctrlKey || event.shiftKey || event.altKey || event.metaKey;
+}
+
+/**
  * The namespace for the `FileTreeBrowser` class statics.
  */
 export namespace FileTreeBrowser {
@@ -135,11 +142,9 @@ export class FileTreeRenderer extends DirListing.Renderer {
    * Create the DOM node for a dir listing.
    */
   createNode(): HTMLElement {
-    const node = document.createElement('div');
-    const content = document.createElement('ul');
-    content.className = 'jp-DirListing-content';
-    node.appendChild(content);
-    node.tabIndex = 1;
+    const node = super.createNode();
+    // We don't want any header
+    DOMUtils.findElement(node, 'jp-DirListing-header')?.remove();
     return node;
   }
 
@@ -263,6 +268,22 @@ export class DirTreeListing extends DirListing {
   ): void {
     super.setColumnVisibility(name, visible);
     this.update();
+  }
+
+  /**
+   * Update the setting to sort notebooks above files.
+   */
+  setNotebooksFirstSorting(isEnabled: boolean): void {
+    super.setNotebooksFirstSorting(isEnabled);
+    this.model.setSortOptions({ notebooksFirst: isEnabled });
+  }
+
+  /**
+   * Update the setting to sort file names naturally, e.g. file2 before file10.
+   */
+  setSortFileNamesNaturally(isEnabled: boolean): void {
+    super.setSortFileNamesNaturally(isEnabled);
+    this.model.setSortOptions({ naturally: isEnabled });
   }
 
   /**
@@ -460,7 +481,11 @@ export class DirTreeListing extends DirListing {
 
     if (entry) {
       if (entry.type === 'directory') {
-        if (this._singleClickToUnfold && event.button === 0) {
+        if (
+          this._singleClickToUnfold &&
+          event.button === 0 &&
+          !hasModifier(event)
+        ) {
           event.preventDefault();
           event.stopPropagation();
           void this._toggle(entry.path);
@@ -474,7 +499,7 @@ export class DirTreeListing extends DirListing {
   private async _eventDblClick(event: MouseEvent): Promise<void> {
     const entry = this.modelForClick(event);
 
-    if (entry?.type === 'directory') {
+    if (entry?.type === 'directory' && !hasModifier(event)) {
       event.preventDefault();
       event.stopPropagation();
       if (!this._singleClickToUnfold) {
@@ -614,6 +639,10 @@ export class DirTreeListing extends DirListing {
       if (newPath === path) {
         continue;
       }
+      // Skip directories dropped on themselves or on their content.
+      if (newDir === path || newDir.startsWith(path + '/')) {
+        continue;
+      }
 
       if (event.dropAction === 'copy') {
         promises.push(manager.copy(path, newDir));
@@ -652,7 +681,11 @@ export class DirTreeListing extends DirListing {
     if (entry) {
       if (entry.type === 'directory') {
         const isCurrentlyOpen = this.model.isOpen(entry.path);
-        if (isCurrentlyOpen && this._singleClickToUnfold) {
+        if (
+          isCurrentlyOpen &&
+          this._singleClickToUnfold &&
+          !hasModifier(event)
+        ) {
           const parent = PathExt.dirname(entry.path);
           this.model.path = parent ? '/' + parent : this.model.rootPath;
         } else {
@@ -690,6 +723,16 @@ export class DirTreeListing extends DirListing {
   }
 
   handleEvent(event: Event): void {
+    // @ts-ignore
+    if (event.target === this._editNode) {
+      // Editing a name must not open, close nor select anything. The base class
+      // opens the item on a double click, which should only select a word.
+      if (event.type !== 'dblclick') {
+        super.handleEvent(event);
+      }
+      return;
+    }
+
     switch (event.type) {
       case 'click':
         this._eventClick(event as MouseEvent);
@@ -803,6 +846,21 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
   }
 
   /**
+   * Upload a file.
+   *
+   * @param file - The file to upload.
+   * @param path - The destination directory; defaults to the current one.
+   */
+  async upload(file: File, path = this.path): Promise<Contents.IModel> {
+    // The base class considers that the current directory is the root.
+    const directory = this._directoryKey(path);
+    return super.upload(
+      file,
+      directory === this._rootKey ? undefined : directory
+    );
+  }
+
+  /**
    * Set the filter of the items.
    */
   setFilter(filter: Parameters<FilterFileBrowserModel['setFilter']>[0]): void {
@@ -823,10 +881,17 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
    * is the root directory or `'.'`.
    *
    * @returns A promise that resolves when the items are up to date.
+   *
+   * #### Notes
+   * The directory becomes the current one, unless it does not exist.
    */
   async cd(path = '.'): Promise<void> {
-    const directory = path === '.' ? this._rootKey : this._directoryKey(path);
+    if (path === '.') {
+      return this._refreshAll();
+    }
+    const directory = this._directoryKey(path);
     if (directory === this._rootKey) {
+      this.path = this.rootPath;
       return this._refreshAll();
     }
 
@@ -844,6 +909,9 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
     }
     try {
       await this._fetchOpenDirectories(parent);
+      if (parent === directory) {
+        this.path = '/' + directory;
+      }
     } catch (error) {
       if (!this._children.has(parent)) {
         delete this.openState[parent];
@@ -1258,21 +1326,56 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
   }
 
   /**
-   * Sort the entries
+   * Change how the entries are sorted.
+   */
+  setSortOptions(options: {
+    notebooksFirst?: boolean;
+    naturally?: boolean;
+  }): void {
+    const sortOptions = { ...this._sortOptions, ...options };
+    if (
+      sortOptions.notebooksFirst === this._sortOptions.notebooksFirst &&
+      sortOptions.naturally === this._sortOptions.naturally
+    ) {
+      return;
+    }
+    this._sortOptions = sortOptions;
+    this._children.forEach((items, directory) => {
+      this._children.set(directory, this.sortContents(items));
+    });
+    if (this._children.size > 0) {
+      this._updateItems();
+    }
+  }
+
+  /**
+   * Sort the entries like the default file browser does: the directories
+   * first, by name.
    *
    * @param data: The entries to sort
    * @returns the sorted entries
    */
   private sortContents(data: Contents.IModel[]): Contents.IModel[] {
-    const directories = data.filter(value => value.type === 'directory');
-    const files = data.filter(value => value.type !== 'directory');
+    const { notebooksFirst, naturally } = this._sortOptions;
+    const options = { numeric: naturally, sensitivity: 'base' } as const;
+    let collator: Intl.Collator;
+    try {
+      const language = this.translator.languageCode?.replace('_', '-');
+      collator = new Intl.Collator(language, options);
+    } catch {
+      // Invalid language code
+      collator = new Intl.Collator(undefined, options);
+    }
 
-    const sortedDirectories = directories.sort((a, b) =>
-      a.name.localeCompare(b.name)
+    const rank = (item: Contents.IModel) =>
+      item.type === 'directory'
+        ? 0
+        : item.type === 'notebook' && notebooksFirst
+        ? 1
+        : 2;
+    return [...data].sort(
+      (a, b) => rank(a) - rank(b) || collator.compare(a.name, b.name)
     );
-    const sortedFiles = files.sort((a, b) => a.name.localeCompare(b.name));
-
-    return sortedDirectories.concat(sortedFiles);
   }
 
   protected onFileChanged(
@@ -1318,6 +1421,7 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
   private _canSave = false;
   private _savedOpenState: string | null = null;
   private _skipFetch = false;
+  private _sortOptions = { notebooksFirst: false, naturally: true };
   private _isPolling = false;
 
   // The sorted content of the directories.
