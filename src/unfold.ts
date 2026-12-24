@@ -8,7 +8,11 @@ import { ElementExt } from '@lumino/domutils';
 
 import { PromiseDelegate, ReadonlyJSONObject } from '@lumino/coreutils';
 
+import { MessageLoop } from '@lumino/messaging';
+
 import { Signal } from '@lumino/signaling';
+
+import { Widget } from '@lumino/widgets';
 
 import { DOMUtils, showErrorMessage } from '@jupyterlab/apputils';
 
@@ -268,6 +272,97 @@ export class DirTreeListing extends DirListing {
     return this._model;
   }
 
+  /**
+   * Rename the selected item.
+   *
+   * The base class builds the paths from the current path of the model, which
+   * is not always the parent directory of the item in a tree. Report the parent
+   * directory as the current path until the rename is done.
+   */
+  async rename(): Promise<string> {
+    const item = this._itemToRename();
+    if (!item) {
+      return super.rename();
+    }
+
+    const parent = PathExt.dirname(item.path) || this.model.rootPath;
+    const name = await this.model.withPath(parent, () => super.rename());
+
+    // The base class moves the focus to the first item with that name, which
+    // may be in another directory.
+    const path = PathExt.join(parent, name);
+    // @ts-ignore
+    const items: Contents.IModel[] = this._sortedItems;
+    // @ts-ignore
+    const focused = items[this._focusIndex];
+    if (
+      !this.isDisposed &&
+      this.selection[path] &&
+      focused?.name === name &&
+      focused.path !== path
+    ) {
+      // @ts-ignore
+      this._focusItem(this._indexOfPath(path));
+    }
+    return name;
+  }
+
+  /**
+   * The item that the base class renames: the focused item if it is selected,
+   * the last selected item otherwise.
+   */
+  private _itemToRename(): Contents.IModel | undefined {
+    // @ts-ignore
+    const items: Contents.IModel[] = this._sortedItems;
+    // @ts-ignore
+    const focused = items[this._focusIndex];
+    if (focused && this.selection[focused.path]) {
+      return focused;
+    }
+    const path = Object.keys(this.selection).pop();
+    return items.find(item => item.path === path);
+  }
+
+  private _indexOfPath(path: string): number {
+    // @ts-ignore
+    const items: Contents.IModel[] = this._sortedItems;
+    return ArrayExt.findFirstIndex(items, item => item.path === path);
+  }
+
+  /**
+   * Select an item by name.
+   *
+   * Several items can have the same name in a tree: look in the current
+   * directory first, and let the base class search the whole tree otherwise.
+   */
+  async _selectItemByName(
+    name: string,
+    focus = false,
+    force = false
+  ): Promise<void> {
+    const path = PathExt.join(this.model.path, name);
+    if (!force && this.selection[path]) {
+      return;
+    }
+
+    // Make sure the file is available.
+    await this.model.refresh();
+    if (this.isDisposed) {
+      throw new Error('File browser is disposed.');
+    }
+
+    const index = this._indexOfPath(path);
+    if (index === -1) {
+      // @ts-ignore
+      return super._selectItemByName(name, focus, force);
+    }
+    // @ts-ignore
+    this._selectItem(index, false, focus);
+    MessageLoop.sendMessage(this, Widget.Msg.UpdateRequest);
+    // @ts-ignore
+    ElementExt.scrollIntoViewIfNeeded(this.contentNode, this._items[index]);
+  }
+
   private _eventClick(event: MouseEvent): void {
     const entry = this.modelForClick(event);
 
@@ -440,6 +535,12 @@ export class DirTreeListing extends DirListing {
    * is clicking on an empty space.
    */
   private _eventMouseDown(event: MouseEvent): void {
+    if (event.button === 2) {
+      // The context menu commands (paste, new file...) use the current path.
+      this._setPathFromContextMenu(event);
+      return;
+    }
+
     if (event.button !== 0) {
       return;
     }
@@ -466,6 +567,15 @@ export class DirTreeListing extends DirListing {
 
       this.model.path = this.model.rootPath;
     }
+  }
+
+  private _setPathFromContextMenu(event: MouseEvent): void {
+    const entry = this.modelForClick(event);
+    const directory =
+      entry?.type === 'directory'
+        ? entry.path
+        : PathExt.dirname(entry?.path ?? '');
+    this.model.path = directory ? '/' + directory : this.model.rootPath;
   }
 
   private _hitTestNodes(nodes: HTMLElement[], event: MouseEvent): number {
@@ -522,7 +632,7 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
   }
 
   get path(): string {
-    return this._path;
+    return this._pinnedPath ? this._pinnedPath.path : this._path;
   }
 
   set path(value: string) {
@@ -546,6 +656,30 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
         oldValue,
         newValue: this._path
       });
+    }
+  }
+
+  /**
+   * Report a given path as the current path until an operation is done.
+   *
+   * @param path - The path to report.
+   * @param operation - The operation to run.
+   *
+   * @returns The result of the operation.
+   *
+   * #### Notes
+   * Changes of the current path in the meantime are effective afterwards.
+   */
+  async withPath<T>(path: string, operation: () => Promise<T>): Promise<T> {
+    const pinnedPath = { path };
+    this._pinnedPath = pinnedPath;
+    try {
+      return await operation();
+    } finally {
+      // Another operation may have started in the meantime.
+      if (this._pinnedPath === pinnedPath) {
+        this._pinnedPath = null;
+      }
     }
   }
 
@@ -692,6 +826,21 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
     return !!this.openState[this._normalizePath(path)];
   }
 
+  /**
+   * Open a directory and its parents, if they are not open yet.
+   *
+   * @param path - The path of the directory.
+   */
+  async reveal(path: string): Promise<void> {
+    const parts = this._normalizePath(path).split('/');
+    const isRevealed = parts.every((_, i) =>
+      this.isOpen(parts.slice(0, i + 1).join('/'))
+    );
+    if (path !== this.rootPath && !isRevealed) {
+      await this.cd(path);
+    }
+  }
+
   private async fetchContent(
     path: string,
     pathToUpdate?: string
@@ -773,6 +922,7 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
   private _savedState: IStateDB | null = null;
   private _stateKey: string | null = null;
   private _path: string;
+  private _pinnedPath: { path: string } | null = null;
   private contentManager: Contents.IManager;
   private openState: { [path: string]: boolean } = {};
   private _cdPending: Promise<void> | null = null;
@@ -800,6 +950,25 @@ export class FileTreeBrowser extends FileBrowser {
       // @ts-ignore
       this._showFileCheckboxes = false;
     }
+  }
+
+  /**
+   * Create a new directory in the current directory.
+   */
+  async createNewDirectory(): Promise<Contents.IModel> {
+    // The new item must be visible to be renamed.
+    await this.model.reveal(this.model.path);
+    return super.createNewDirectory();
+  }
+
+  /**
+   * Create a new file in the current directory.
+   */
+  async createNewFile(
+    options: FileBrowser.IFileOptions
+  ): Promise<Contents.IModel> {
+    await this.model.reveal(this.model.path);
+    return super.createNewFile(options);
   }
 
   protected createDirListing(options: DirListing.IOptions): DirListing {
