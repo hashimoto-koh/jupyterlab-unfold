@@ -51,6 +51,11 @@ const DROP_TARGET_CLASS = 'jp-mod-dropTarget';
  */
 const CONTENTS_MIME = 'application/x-jupyter-icontents';
 
+/**
+ * The maximum number of directories fetched at the same time.
+ */
+const MAX_REQUESTS = 6;
+
 export const folderOpenIcon = new LabIcon({
   name: 'ui-components:folder-open',
   svgstr: folderOpenSvgstr
@@ -371,7 +376,7 @@ export class DirTreeListing extends DirListing {
         if (this._singleClickToUnfold && event.button === 0) {
           event.preventDefault();
           event.stopPropagation();
-          void this.model.toggle(entry.path);
+          void this._toggle(entry.path);
           return;
         }
       }
@@ -386,10 +391,22 @@ export class DirTreeListing extends DirListing {
       event.preventDefault();
       event.stopPropagation();
       if (!this._singleClickToUnfold) {
-        await this.model.toggle(entry.path);
+        await this._toggle(entry.path);
       }
     } else {
       super.handleEvent(event);
+    }
+  }
+
+  private async _toggle(path: string): Promise<void> {
+    try {
+      await this.model.toggle(path);
+    } catch (error) {
+      void showErrorMessage(
+        // @ts-ignore
+        this._trans._p('showErrorMessage', 'Open directory'),
+        error as Error
+      );
     }
   }
 
@@ -397,9 +414,7 @@ export class DirTreeListing extends DirListing {
     // @ts-ignore
     this._onItemOpened.emit(item);
     if (item.type === 'directory') {
-      // @ts-ignore
-      const localPath = this._manager.services.contents.localPath(item.path);
-      void this.model.toggle(localPath);
+      void this._toggle(item.path);
     } else {
       const path = item.path;
       // @ts-ignore
@@ -687,51 +702,68 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
    * Force a refresh of the directory contents.
    */
   async refresh(): Promise<void> {
-    await this.cd(this.rootPath);
-    // @ts-ignore
-    this._refreshed.emit(void 0);
+    if (this._skipFetch) {
+      this._updateItems();
+      return;
+    }
+    if (!this._isPolling) {
+      // The base class starts the automatic refresh with the first one.
+      this._isPolling = true;
+      await super.refresh();
+      return;
+    }
+    await this._refreshAll();
   }
 
   /**
-   * Change directory.
-   *
-   * @param path - The path to the file or directory.
-   *
-   * @returns A promise with the contents of the directory.
+   * Set the filter of the items.
    */
-  async cd(pathToUpdate = this.rootPath): Promise<void> {
-    if (this._cdPending) {
-      await this._cdPending;
+  setFilter(filter: Parameters<FilterFileBrowserModel['setFilter']>[0]): void {
+    this._withoutFetch(() => super.setFilter(filter));
+  }
+
+  /**
+   * Set the inclusion of hidden files.
+   */
+  showHiddenFiles(value: boolean): void {
+    this._withoutFetch(() => super.showHiddenFiles(value));
+  }
+
+  /**
+   * Open a directory and its parents.
+   *
+   * @param path - The path to the directory. The whole tree is refreshed if it
+   * is the root directory or `'.'`.
+   *
+   * @returns A promise that resolves when the items are up to date.
+   */
+  async cd(path = '.'): Promise<void> {
+    const directory = path === '.' ? this._rootKey : this._directoryKey(path);
+    if (directory === this._rootKey) {
+      return this._refreshAll();
     }
 
-    const performCd = async () => {
-      const result = await this.fetchContent(this.rootPath, pathToUpdate);
-
-      // @ts-ignore
-      this.handleContents({
-        name: this.rootPath,
-        path: this.rootPath,
-        type: 'directory',
-        content: result
-      });
-
-      if (this._savedState && this._stateKey) {
-        void this._savedState.save(this._stateKey, {
-          openState: this.openState
-        });
+    let parent = this._rootKey;
+    for (const child of this._parents(directory)) {
+      if (!this._hasDirectory(parent, child)) {
+        // It may be missing because it is new.
+        await this._fetchDirectory(parent);
+        if (!this._hasDirectory(parent, child)) {
+          break;
+        }
       }
-
-      this.onRunningChanged(
-        this.manager.services.sessions,
-        this.manager.services.sessions.running()
-      );
-    };
-
-    this._cdPending = performCd();
+      this.openState[child] = true;
+      parent = child;
+    }
     try {
-      await this._cdPending;
+      await this._fetchOpenDirectories(parent);
+    } catch (error) {
+      if (!this._children.has(parent)) {
+        delete this.openState[parent];
+      }
+      throw error;
     } finally {
-      this._cdPending = null;
+      this._updateItems();
     }
   }
 
@@ -769,36 +801,51 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
     // Set the file browser key for state database fetch/save.
     this._stateKey = key;
 
-    if (!populate || !state) {
-      this._isRestored.resolve(undefined);
-      return;
-    }
-
-    await manager.services.ready;
-
     try {
-      const value = await state.fetch(key);
+      if (populate && state) {
+        await manager.services.ready;
 
-      if (!value) {
-        await this.cd(this.rootPath);
-        this._isRestored.resolve(undefined);
-        return;
+        const value = (await state.fetch(key)) as
+          | ReadonlyJSONObject
+          | undefined;
+        const saved = Object.entries(value?.openState ?? {})
+          .filter(([path, isOpen]) => isOpen && path && path !== '.')
+          .map(([path]) => this._directoryKey(path));
+        this._savedOpenState = JSON.stringify(saved.sort());
+        saved.forEach(path => (this.openState[path] = true));
+        await this._refreshAll();
       }
-
-      this.openState = (value as ReadonlyJSONObject)['openState'] as {
-        [path: string]: boolean;
-      };
-      await this.cd(this.rootPath);
     } catch (error) {
-      await this.cd(this.rootPath);
-      await state.remove(key);
+      console.warn('Failed to restore the file browser', error);
+    } finally {
+      this._canSave = true;
+      this._isRestored.resolve(undefined);
     }
-
-    this._isRestored.resolve(undefined);
   }
 
   private _normalizePath(path: string): string {
     return path.replace(/^\/+/, '');
+  }
+
+  /**
+   * The key of a directory: its path, including the name of the drive.
+   */
+  private _directoryKey(path: string): string {
+    const key = this._normalizePath(path);
+    return key.startsWith(this.rootPath) ? key : this.rootPath + key;
+  }
+
+  private get _rootKey(): string {
+    return this.rootPath;
+  }
+
+  /**
+   * The keys of the directories leading to a directory, itself included and
+   * the root directory excluded.
+   */
+  private _parents(directory: string): string[] {
+    const parts = directory.slice(this._rootKey.length).split('/');
+    return parts.map((_, i) => this._rootKey + parts.slice(0, i + 1).join('/'));
   }
 
   /**
@@ -807,11 +854,32 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
    * @param pathToToggle - The path to discover/hide.
    */
   async toggle(pathToToggle = this.rootPath): Promise<void> {
-    const norm = this._normalizePath(pathToToggle);
-    this.openState[norm] = !this.openState[norm];
+    const directory = this._directoryKey(pathToToggle);
+    if (directory === this._rootKey) {
+      return this._refreshAll();
+    }
 
-    // Refresh
-    await this.cd(this.rootPath);
+    if (this.isOpen(directory)) {
+      delete this.openState[directory];
+      this._updateItems();
+      return;
+    }
+
+    // Show what is known, and update it afterwards.
+    const isKnown = this._children.has(directory);
+    this.openState[directory] = true;
+    this._updateItems();
+    try {
+      await this._fetchOpenDirectories(directory);
+    } catch (error) {
+      if (!isKnown) {
+        delete this.openState[directory];
+        throw error;
+      }
+      this._onFetchError(directory, error);
+    } finally {
+      this._updateItems();
+    }
   }
 
   /**
@@ -823,7 +891,8 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
    *
    */
   isOpen(path: string): boolean {
-    return !!this.openState[this._normalizePath(path)];
+    const directory = this._directoryKey(path);
+    return directory === this._rootKey || !!this.openState[directory];
   }
 
   /**
@@ -832,65 +901,273 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
    * @param path - The path of the directory.
    */
   async reveal(path: string): Promise<void> {
-    const parts = this._normalizePath(path).split('/');
-    const isRevealed = parts.every((_, i) =>
-      this.isOpen(parts.slice(0, i + 1).join('/'))
-    );
-    if (path !== this.rootPath && !isRevealed) {
+    const parents = this._parents(this._directoryKey(path));
+    if (!parents.every(parent => this.isOpen(parent))) {
       await this.cd(path);
     }
   }
 
-  private async fetchContent(
-    path: string,
-    pathToUpdate?: string
-  ): Promise<Contents.IModel[]> {
-    const result = await this.contentManager.get(path);
-
-    if (!result.content) {
-      return [];
+  /**
+   * Update the items from the known contents of the open directories.
+   */
+  private _updateItems(): void {
+    if (this.isDisposed) {
+      return;
     }
 
-    let items: Contents.IModel[] = [];
-
-    const sortedContent = this.sortContents(result.content);
-
-    const normPath = this._normalizePath(path);
-    this.openState[normPath] = true;
-
-    for (const entry of sortedContent) {
-      items.push(entry);
-
-      if (entry.type !== 'directory') {
-        continue;
+    const items: Contents.IModel[] = [];
+    const addItems = (directory: string) => {
+      for (const item of this._children.get(directory) ?? []) {
+        items.push(item);
+        if (item.type === 'directory' && this.isOpen(item.path)) {
+          addItems(this._directoryKey(item.path));
+        }
       }
+    };
+    addItems(this._rootKey);
 
-      const normEntry = this._normalizePath(entry.path);
-      const isPathToUpdate =
-        !!pathToUpdate &&
-        pathToUpdate !== '.' &&
-        pathToUpdate !== this.rootPath &&
-        (pathToUpdate === '/' + normEntry ||
-          pathToUpdate.startsWith('/' + normEntry + '/') ||
-          pathToUpdate === normEntry ||
-          pathToUpdate.startsWith(normEntry + '/'));
+    // @ts-ignore
+    this.handleContents({
+      name: this.rootPath,
+      path: this.rootPath,
+      type: 'directory',
+      content: items
+    });
+    this._saveOpenState();
 
-      const isOpen = isPathToUpdate || this.isOpen(normEntry);
+    // This emits the `refreshed` signal.
+    this.onRunningChanged(
+      this.manager.services.sessions,
+      this.manager.services.sessions.running()
+    );
+  }
 
-      if (isOpen) {
-        this.openState[normEntry] = true;
-        const subEntryContent = await this.fetchContent(
-          entry.path,
-          pathToUpdate
+  /**
+   * Run a method of the base class that refreshes the model although only the
+   * selection of the items to show changes.
+   */
+  private _withoutFetch(method: () => void): void {
+    this._skipFetch = true;
+    try {
+      method();
+    } finally {
+      this._skipFetch = false;
+    }
+  }
+
+  private _hasDirectory(parent: string, directory: string): boolean {
+    return !!this._children
+      .get(parent)
+      ?.some(
+        item =>
+          item.type === 'directory' &&
+          this._directoryKey(item.path) === directory
+      );
+  }
+
+  /**
+   * List a directory and the open directories visible in it.
+   */
+  private _openDirectories(directory: string): string[] {
+    const directories = [directory];
+    for (const item of this._children.get(directory) ?? []) {
+      if (item.type === 'directory' && this.isOpen(item.path)) {
+        directories.push(
+          ...this._openDirectories(this._directoryKey(item.path))
         );
-
-        items = items.concat(subEntryContent);
-      } else {
-        this.openState[normEntry] = false;
       }
     }
+    return directories;
+  }
 
-    return items;
+  /**
+   * Fetch the content of a directory.
+   *
+   * #### Notes
+   * This must not change which directories are open: the user can open and
+   * close directories in the meantime.
+   */
+  private async _fetchDirectory(directory: string): Promise<void> {
+    const request = ++this._lastRequest;
+    const { content } = await this.contentManager.get(directory);
+
+    // Ignore the response if the one of a later request came first.
+    if (
+      !this.isDisposed &&
+      request > (this._appliedRequests.get(directory) ?? 0)
+    ) {
+      this._appliedRequests.set(directory, request);
+      this._children.set(directory, this.sortContents(content ?? []));
+    }
+  }
+
+  /**
+   * Fetch several directories, a few at a time.
+   *
+   * @param directories - The directories to fetch.
+   * @param required - The directory whose failure is an error.
+   */
+  private async _fetchDirectories(
+    directories: string[],
+    required: string
+  ): Promise<void> {
+    const queue = [...directories];
+    const fetchNext = async (): Promise<void> => {
+      while (queue.length > 0) {
+        const directory = queue.shift()!;
+        try {
+          await this._fetchDirectory(directory);
+        } catch (error) {
+          if (directory === required) {
+            queue.length = 0;
+            throw error;
+          }
+          this._onFetchError(directory, error);
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(MAX_REQUESTS, queue.length) }, fetchNext)
+    );
+  }
+
+  /**
+   * Fetch a directory and the open directories in it.
+   */
+  private async _fetchOpenDirectories(directory: string): Promise<void> {
+    const fetched = new Set<string>();
+    while (!this.isDisposed) {
+      // The content of a directory can reveal other open directories.
+      const directories = this._openDirectories(directory).filter(
+        path => !fetched.has(path)
+      );
+      if (directories.length === 0) {
+        return;
+      }
+      directories.forEach(path => fetched.add(path));
+      await this._fetchDirectories(directories, directory);
+    }
+  }
+
+  /**
+   * Handle the failure to fetch a directory: one unreadable directory must not
+   * prevent the others from being updated.
+   */
+  private _onFetchError(directory: string, error: any): void {
+    if (error?.response?.status === 404) {
+      this._forget(directory);
+    } else {
+      console.warn(`Failed to list the directory "${directory}"`, error);
+    }
+  }
+
+  /**
+   * Forget a directory and all the directories in it.
+   */
+  private _forget(directory: string): void {
+    const isInside = (path: string) =>
+      path === directory || path.startsWith(directory + '/');
+    Object.keys(this.openState)
+      .filter(isInside)
+      .forEach(path => delete this.openState[path]);
+    Array.from(this._children.keys())
+      .filter(isInside)
+      .forEach(path => this._children.delete(path));
+  }
+
+  /**
+   * Refresh the whole tree.
+   *
+   * #### Notes
+   * Calls during a refresh share the next one, so that the items are at least
+   * as recent as the call when the promise resolves.
+   */
+  private _refreshAll(): Promise<void> {
+    if (this._nextRefresh) {
+      return this._nextRefresh;
+    }
+
+    const start = (): Promise<void> => {
+      this._nextRefresh = null;
+      const refresh = this._fetchOpenDirectories(this._rootKey)
+        .then(() => this._updateItems())
+        .finally(() => {
+          if (this._currentRefresh === refresh) {
+            this._currentRefresh = null;
+          }
+        });
+      this._currentRefresh = refresh;
+      return refresh;
+    };
+
+    if (!this._currentRefresh) {
+      return start();
+    }
+    this._nextRefresh = this._currentRefresh.then(start, start);
+    return this._nextRefresh;
+  }
+
+  /**
+   * Refresh the outdated directories.
+   */
+  private async _refreshOutdated(): Promise<void> {
+    if (this._isRefreshingOutdated) {
+      // They are handled by the current call.
+      return;
+    }
+    this._isRefreshingOutdated = true;
+    try {
+      while (this._outdated.size > 0 && !this.isDisposed) {
+        const visible = this._openDirectories(this._rootKey);
+        const outdated = visible.filter(path => this._outdated.has(path));
+        // The other ones are fetched when they are opened.
+        this._outdated.forEach(path => {
+          if (!outdated.includes(path)) {
+            this._children.delete(path);
+          }
+        });
+        this._outdated.clear();
+        if (outdated.length === 0) {
+          continue;
+        }
+        await this._fetchDirectories(outdated, this._rootKey);
+
+        // A moved directory can be open without being known.
+        let unknown: string[];
+        const requested = new Set<string>();
+        do {
+          unknown = this._openDirectories(this._rootKey).filter(
+            path => !this._children.has(path) && !requested.has(path)
+          );
+          unknown.forEach(path => requested.add(path));
+          await this._fetchDirectories(unknown, this._rootKey);
+        } while (unknown.length > 0);
+        this._updateItems();
+      }
+    } finally {
+      this._isRefreshingOutdated = false;
+    }
+  }
+
+  private _serializeOpenState(): string {
+    return JSON.stringify(Object.keys(this.openState).sort());
+  }
+
+  /**
+   * Save which directories are open, if it changed.
+   */
+  private _saveOpenState(): void {
+    // Do not overwrite the saved state before it is restored.
+    if (!this._savedState || !this._stateKey || !this._canSave) {
+      return;
+    }
+    const serialized = this._serializeOpenState();
+    if (serialized !== this._savedOpenState) {
+      this._savedOpenState = serialized;
+      void this._savedState.save(this._stateKey, {
+        openState: { ...this.openState }
+      });
+    }
   }
 
   /**
@@ -915,7 +1192,33 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
     sender: Contents.IManager,
     change: Contents.IChangedArgs
   ): void {
-    this.refresh();
+    const oldPath = change.oldValue?.path;
+    const newPath = change.newValue?.path;
+
+    if (oldPath && change.type !== 'save') {
+      const oldKey = this._normalizePath(oldPath);
+      const isOpen = Object.keys(this.openState).filter(
+        path => path === oldKey || path.startsWith(oldKey + '/')
+      );
+      this._forget(oldKey);
+      if (change.type === 'rename' && newPath) {
+        // Keep the moved directories open.
+        const newKey = this._normalizePath(newPath);
+        isOpen.forEach(path => {
+          this.openState[newKey + path.slice(oldKey.length)] = true;
+        });
+      }
+    }
+
+    for (const path of [oldPath, newPath]) {
+      if (path) {
+        const key = this._normalizePath(path);
+        this._outdated.add(PathExt.dirname(key) || this._rootKey);
+      }
+    }
+    this._refreshOutdated().catch(error => {
+      console.warn('Failed to refresh the file browser', error);
+    });
   }
 
   private _isRestored = new PromiseDelegate<void>();
@@ -925,7 +1228,20 @@ export class FilterFileTreeBrowserModel extends FilterFileBrowserModel {
   private _pinnedPath: { path: string } | null = null;
   private contentManager: Contents.IManager;
   private openState: { [path: string]: boolean } = {};
-  private _cdPending: Promise<void> | null = null;
+  private _canSave = false;
+  private _savedOpenState: string | null = null;
+  private _skipFetch = false;
+  private _isPolling = false;
+
+  // The sorted content of the directories.
+  private _children = new Map<string, Contents.IModel[]>();
+  private _lastRequest = 0;
+  private _appliedRequests = new Map<string, number>();
+
+  private _currentRefresh: Promise<void> | null = null;
+  private _nextRefresh: Promise<void> | null = null;
+  private _outdated = new Set<string>();
+  private _isRefreshingOutdated = false;
 }
 
 /**
