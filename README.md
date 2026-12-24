@@ -19,7 +19,7 @@ The original upstream repository intentionally disables the display of `Last Mod
 
 ## Requirements
 
-- JupyterLab >= 4.0.0,<5.0 (tested on JupyterLab 4.6.3)
+- JupyterLab >= 4.0.0,<5.0 (tested on JupyterLab 4.6.7)
 
 ## Install
 

@@ -45,13 +45,7 @@ describe('jupyterlab-unfold', () => {
     });
 
     function createTestNode(hiddenColumns: Set<string>): HTMLElement {
-      const node = renderer.createItemNode(hiddenColumns as any);
-      if (!hiddenColumns.has('date_created')) {
-        const created = document.createElement('div');
-        created.className = 'jp-DirListing-itemCreated';
-        node.appendChild(created);
-      }
-      return node;
+      return renderer.createItemNode(hiddenColumns as any);
     }
 
     function getRenderedColumnClasses(node: HTMLElement): string[] {
