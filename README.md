@@ -28,8 +28,12 @@ The original upstream repository intentionally disables the display of `Last Mod
 To install this fork directly from GitHub, execute:
 
 ```bash
-pip install git+https://github.com/hashimoto-koh/jupyterlab-unfold.git
+pip install "git+https://github.com/hashimoto-koh/jupyterlab-unfold.git@v0.3.4+1"
 ```
+
+Node.js is required to build the extension.
+
+The versions of this fork are `<upstream version>+<fork version>`: `0.3.4+1` is the first version of the fork based on the upstream version 0.3.4. To install the latest changes, omit `@v0.3.4+1`.
 
 ## Uninstall
 
