@@ -1,6 +1,7 @@
 import { Dialog } from '@jupyterlab/apputils';
 import { MimeData } from '@lumino/coreutils';
-import { ElementExt } from '@lumino/domutils';
+import { ElementExt, Platform } from '@lumino/domutils';
+import { Drag } from '@lumino/dragdrop';
 import { MessageLoop } from '@lumino/messaging';
 import { Widget } from '@lumino/widgets';
 import { DirTreeListing, FileTreeBrowser } from '../unfold';
@@ -31,7 +32,10 @@ describe('Interactions with the tree', () => {
     return context;
   }
 
-  afterEach(() => browser.dispose());
+  afterEach(() => {
+    jest.restoreAllMocks();
+    browser.dispose();
+  });
 
   const paths = () => Array.from(listing.sortedItems(), item => item.path);
   const selected = () =>
@@ -117,7 +121,8 @@ describe('Interactions with the tree', () => {
     ])(
       'should open only the clicked notebook with %s',
       async (key, options) => {
-        const { manager } = await create(tree(), ['a']);
+        const { manager, model } = await create(tree(), ['a']);
+        browser.navigateToCurrentDirectory = false;
         await click(row('b.ipynb'));
         await click(row('c.txt'), { ctrlKey: true });
         listing.openWithoutKernelModifier = key;
@@ -127,6 +132,7 @@ describe('Interactions with the tree', () => {
         await click(row('a/b.ipynb'), { ...options, detail: 2 });
         doubleClick(row('a/b.ipynb'), options);
         expect(selected()).toEqual(['b.ipynb', 'c.txt']);
+        expect(model.path).toBe(model.rootPath);
         expect(opened).toHaveBeenCalledTimes(1);
         expect(manager.openOrReveal).toHaveBeenCalledTimes(1);
         expect(manager.openOrReveal).toHaveBeenCalledWith(
@@ -167,21 +173,96 @@ describe('Interactions with the tree', () => {
       expect(manager.openOrReveal).toHaveBeenLastCalledWith('b.ipynb');
     });
 
-    it('should cancel the shortcut on drag or release over a different row', async () => {
+    const altMouse = (type: string, options: MouseEventInit = {}) =>
+      new MouseEvent(type, { bubbles: true, altKey: true, ...options });
+
+    it('should cancel when the mouse is released outside the original row', async () => {
       const { manager } = await create(tree(), ['a']);
       listing.openWithoutKernelModifier = 'Alt';
-      const mouse = (type: string) =>
-        new MouseEvent(type, { bubbles: true, altKey: true });
-      row('b.ipynb').dispatchEvent(mouse('mousedown'));
-      row('a/b.ipynb').dispatchEvent(mouse('mouseup'));
-      row('a/b.ipynb').dispatchEvent(mouse('click'));
-      row('b.ipynb').dispatchEvent(mouse('mousedown'));
-      row('b.ipynb').dispatchEvent(
-        Object.assign(mouse('lm-dragenter'), { mimeData: new MimeData() })
-      );
-      row('b.ipynb').dispatchEvent(mouse('mouseup'));
-      row('b.ipynb').dispatchEvent(mouse('click'));
+      const notebook = row('b.ipynb');
+      for (const target of [document.body, row('a/b.ipynb')]) {
+        notebook.dispatchEvent(altMouse('mousedown'));
+        target.dispatchEvent(altMouse('mouseup'));
+        notebook.dispatchEvent(altMouse('click'));
+      }
       expect(manager.openOrReveal).not.toHaveBeenCalled();
+    });
+
+    it('should forget an interrupted press when clicking empty space', async () => {
+      const { manager } = await create(tree());
+      listing.openWithoutKernelModifier = 'Alt';
+      const notebook = row('b.ipynb');
+      notebook.dispatchEvent(altMouse('mousedown'));
+      listing.contentNode.dispatchEvent(altMouse('mousedown'));
+      notebook.dispatchEvent(altMouse('mouseup'));
+      notebook.dispatchEvent(altMouse('click'));
+      expect(manager.openOrReveal).not.toHaveBeenCalled();
+    });
+
+    it('should cancel when DirListing starts dragging outside the tree', async () => {
+      const { manager } = await create(tree());
+      const start = jest
+        .spyOn(Drag.prototype, 'start')
+        .mockResolvedValue('none');
+      listing.openWithoutKernelModifier = 'Alt';
+      const notebook = row('b.ipynb');
+      notebook.dispatchEvent(altMouse('mousedown'));
+      document.body.dispatchEvent(altMouse('mousemove', { clientX: 50 }));
+      expect(start).toHaveBeenCalledWith(50, 0);
+      notebook.dispatchEvent(altMouse('mouseup'));
+      notebook.dispatchEvent(altMouse('click'));
+      expect(manager.openOrReveal).not.toHaveBeenCalled();
+    });
+
+    it('should not start a kernel if Alt is released before the click', async () => {
+      const { manager } = await create(tree());
+      browser.singleClickNavigation = true;
+      listing.openWithoutKernelModifier = 'Alt';
+      const notebook = row('b.ipynb');
+      notebook.dispatchEvent(altMouse('mousedown'));
+      notebook.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      notebook.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(manager.openOrReveal).not.toHaveBeenCalled();
+      await click(notebook);
+      expect(manager.openOrReveal).toHaveBeenCalledWith('b.ipynb');
+    });
+
+    it.each(['Ctrl', 'Ctrl+Alt'] as const)(
+      'should leave %s clicks to the macOS context menu',
+      async key => {
+        const { manager, model } = await create(tree(), ['a']);
+        jest.replaceProperty(Platform, 'IS_MAC', true);
+        listing.openWithoutKernelModifier = key;
+        await click(row('c.txt'));
+        const options = { ctrlKey: true, altKey: key === 'Ctrl+Alt' };
+        const notebook = row('a/b.ipynb');
+        notebook.dispatchEvent(altMouse('mousedown', options));
+        expect(selected()).toContain('a/b.ipynb');
+        expect(model.path).toBe('/a');
+        notebook.dispatchEvent(altMouse('mouseup', options));
+        notebook.dispatchEvent(altMouse('click', options));
+        expect(manager.openOrReveal).not.toHaveBeenCalled();
+      }
+    );
+
+    it('should ignore an empty shortcut value on a plain click', async () => {
+      const { manager } = await create(tree());
+      listing.openWithoutKernelModifier =
+        '' as DirTreeListing.OpenWithoutKernelModifier;
+      await click(row('b.ipynb'));
+      expect(selected()).toEqual(['b.ipynb']);
+      expect(manager.openOrReveal).not.toHaveBeenCalled();
+    });
+
+    it('should not signal an open when the Notebook factory is unavailable', async () => {
+      const { manager } = await create(tree());
+      listing.openWithoutKernelModifier = 'Alt';
+      manager.openOrReveal.mockReturnValueOnce(undefined);
+      const opened = jest.fn();
+      listing.onItemOpened.connect(opened);
+      await click(row('b.ipynb'), { altKey: true });
+      expect(manager.openOrReveal).toHaveBeenCalledTimes(1);
+      expect(opened).not.toHaveBeenCalled();
     });
   });
 

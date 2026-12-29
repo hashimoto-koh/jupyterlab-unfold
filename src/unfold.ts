@@ -4,7 +4,7 @@ import { IDragEvent } from '@lumino/dragdrop';
 
 import { ArrayExt, toArray } from '@lumino/algorithm';
 
-import { ElementExt } from '@lumino/domutils';
+import { ElementExt, Platform } from '@lumino/domutils';
 
 import { PromiseDelegate, ReadonlyJSONObject } from '@lumino/coreutils';
 
@@ -141,10 +141,20 @@ export namespace FileTreeBrowser {
  * A filetree renderer.
  */
 export class FileTreeRenderer extends DirListing.Renderer {
-  constructor(model: FilterFileTreeBrowserModel) {
+  constructor(
+    model: FilterFileTreeBrowserModel,
+    private readonly onDragStart?: () => void
+  ) {
     super();
 
     this.model = model;
+  }
+
+  createDragImage(
+    ...args: Parameters<DirListing.Renderer['createDragImage']>
+  ): HTMLElement {
+    this.onDragStart?.();
+    return super.createDragImage(...args);
   }
 
   /**
@@ -268,7 +278,14 @@ export class FileTreeRenderer extends DirListing.Renderer {
 // @ts-ignore: _onPathChanged is private upstream, need to change this
 export class DirTreeListing extends DirListing {
   constructor(options: DirTreeListing.IOptions) {
-    super({ ...options, renderer: new FileTreeRenderer(options.model) });
+    super({
+      ...options,
+      // DirListing requests the image when a drag actually starts, even
+      // when the first drop target is outside this listing.
+      renderer: new FileTreeRenderer(options.model, () => {
+        this._pendingNotebookPath = undefined;
+      })
+    });
   }
 
   setColumnVisibility(
@@ -547,7 +564,12 @@ export class DirTreeListing extends DirListing {
   }
 
   private _matchesOpenShortcut(event: MouseEvent): boolean {
-    if (event.button !== 0 || this.openWithoutKernelModifier === 'None') {
+    if (
+      event.button !== 0 ||
+      (Platform.IS_MAC && event.ctrlKey) ||
+      !this.openWithoutKernelModifier ||
+      this.openWithoutKernelModifier === 'None'
+    ) {
       return false;
     }
     const keys = [
@@ -562,7 +584,6 @@ export class DirTreeListing extends DirListing {
   protected handleFileSelect(event: MouseEvent): void {
     // DirListing selects on mousedown. Skip only selection so a drag can
     // still start, and wait for a click on the same notebook before opening.
-    this._pendingNotebookPath = undefined;
     if (this._matchesOpenShortcut(event)) {
       const entry = this.modelForClick(event);
       if (entry?.type === 'notebook') {
@@ -578,32 +599,32 @@ export class DirTreeListing extends DirListing {
     const pendingPath = this._pendingNotebookPath;
     this._pendingNotebookPath = undefined;
 
-    if (
-      entry?.type === 'notebook' &&
-      entry.path === pendingPath &&
-      this._matchesOpenShortcut(event)
-    ) {
+    if (pendingPath !== undefined) {
+      // Releasing a modifier cancels the shortcut. Do not let single-click
+      // navigation turn it into a normal open that could start a kernel.
       event.preventDefault();
       event.stopPropagation();
-      if (event.detail < 2) {
+      if (
+        entry?.type === 'notebook' &&
+        entry.path === pendingPath &&
+        this._matchesOpenShortcut(event) &&
+        event.detail < 2
+      ) {
         this.handleOpen(entry, true);
       }
       return;
     }
 
-    if (entry) {
-      if (entry.type === 'directory') {
-        if (
-          this._singleClickToUnfold &&
-          event.button === 0 &&
-          !hasModifier(event)
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
-          void this._toggle(entry.path);
-          return;
-        }
-      }
+    if (
+      entry?.type === 'directory' &&
+      this._singleClickToUnfold &&
+      event.button === 0 &&
+      !hasModifier(event)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      void this._toggle(entry.path);
+      return;
     }
     super.handleEvent(event);
   }
@@ -635,13 +656,12 @@ export class DirTreeListing extends DirListing {
   }
 
   protected handleOpen(item: Contents.IModel, withoutKernel = false): void {
-    // @ts-ignore
-    this._onItemOpened.emit(item);
     if (item.type === 'directory') {
+      this._emitItemOpened(item);
       void this._toggle(item.path);
-    } else if (withoutKernel) {
+    } else if (item.type === 'notebook' && withoutKernel) {
       // Match JupyterLab's Open With → Notebook (no kernel) for this path only.
-      this.model.manager.openOrReveal(
+      const widget = this.model.manager.openOrReveal(
         item.path,
         'Notebook',
         undefined,
@@ -651,11 +671,17 @@ export class DirTreeListing extends DirListing {
           shouldReuse: false
         }
       );
+      if (widget) {
+        this._emitItemOpened(item);
+      }
     } else {
-      const path = item.path;
-      // @ts-ignore
-      this._handleOpenFile(path);
+      super.handleOpen(item);
     }
+  }
+
+  private _emitItemOpened(item: Contents.IModel): void {
+    // @ts-ignore
+    this._onItemOpened.emit(item);
   }
 
   _onPathChanged(): void {
@@ -790,7 +816,13 @@ export class DirTreeListing extends DirListing {
    * is clicking on an empty space.
    */
   private _eventMouseDown(event: MouseEvent): void {
-    if (event.button === 2) {
+    if (this._pendingNotebookPath !== undefined) {
+      return;
+    }
+    if (
+      event.button === 2 ||
+      (event.button === 0 && Platform.IS_MAC && event.ctrlKey)
+    ) {
       // The context menu commands (paste, new file...) use the current path.
       this._setPathFromContextMenu(event);
       return;
@@ -847,6 +879,22 @@ export class DirTreeListing extends DirListing {
   }
 
   handleEvent(event: Event): void {
+    // The base class skips handleFileSelect on empty space and in the editor.
+    // It captures mouseup on document, including releases outside the tree.
+    if (event.type === 'mousedown') {
+      this._pendingNotebookPath = undefined;
+    } else if (
+      event.type === 'mouseup' &&
+      this._pendingNotebookPath !== undefined
+    ) {
+      const released = this.node.contains(event.target as Node)
+        ? this.modelForClick(event as MouseEvent)
+        : undefined;
+      if (released?.path !== this._pendingNotebookPath) {
+        this._pendingNotebookPath = undefined;
+      }
+    }
+
     // @ts-ignore
     if (event.target === this._editNode) {
       // Editing a name must not open, close nor select anything. The base class

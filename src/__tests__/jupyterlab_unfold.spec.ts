@@ -1,6 +1,11 @@
 import { Contents } from '@jupyterlab/services';
+import { nullTranslator } from '@jupyterlab/translation';
+import { Signal } from '@lumino/signaling';
+import fileBrowserFactory from '../index';
+import { createModel } from './utils';
 import {
   DirTreeListing,
+  FileTreeBrowser,
   FileTreeRenderer,
   FilterFileTreeBrowserModel
 } from '../unfold';
@@ -27,6 +32,45 @@ describe('jupyterlab-unfold', () => {
         default: 'None',
         enum: ['None', 'Alt', 'Ctrl', 'Shift', 'Meta', 'Ctrl+Alt', 'Alt+Shift']
       });
+    });
+
+    it('should load and update the shortcut on the same browser', async () => {
+      const { manager, model } = createModel({ '': [] });
+      const values: Record<string, string | undefined> = {
+        openWithoutKernelModifier: 'Shift'
+      };
+      const changed = new Signal<object, void>({});
+      const settings = {
+        load: async () => ({
+          changed,
+          get: (key: string) => ({ composite: values[key] })
+        })
+      };
+      const factory = await fileBrowserFactory.activate(
+        { restored: Promise.resolve() } as any,
+        manager,
+        nullTranslator,
+        settings,
+        null,
+        null,
+        null
+      );
+      const browser = factory.createFileBrowser('test', { auto: false });
+      try {
+        expect(browser).toBeInstanceOf(FileTreeBrowser);
+        const { listing } = browser as unknown as FileTreeBrowser;
+        expect(listing.openWithoutKernelModifier).toBe('Shift');
+        values.openWithoutKernelModifier = 'Ctrl+Alt';
+        changed.emit(undefined);
+        expect(listing.openWithoutKernelModifier).toBe('Ctrl+Alt');
+        delete values.openWithoutKernelModifier;
+        changed.emit(undefined);
+        expect(listing.openWithoutKernelModifier).toBe('None');
+      } finally {
+        browser.dispose();
+        factory.tracker.dispose();
+        model.dispose();
+      }
     });
   });
 
@@ -300,33 +344,29 @@ describe('jupyterlab-unfold', () => {
       expect(updateSpy).toHaveBeenCalled();
     });
 
-    it('should toggle directory on handleOpen for directory item', () => {
-      const toggleMock = jest.fn();
-      const mockModel = {
-        fileChanged: { connect: jest.fn() },
-        refreshed: { connect: jest.fn() },
-        pathChanged: { connect: jest.fn() },
-        sessions: () => [],
-        items: () => [],
-        toggle: toggleMock,
-        manager: {
-          services: {
-            contents: {
-              localPath: (p: string) => p
-            }
-          },
-          registry: { getFileTypeForModel: jest.fn() },
-          activateRequested: { connect: jest.fn() }
+    it.each([false, true])(
+      'should only toggle a directory with withoutKernel set to %s',
+      async withoutKernel => {
+        const { manager, model } = createModel({ '': ['my-folder/'] });
+        const listing = new DirTreeListing({ model });
+        const toggle = jest.spyOn(model, 'toggle').mockResolvedValue(undefined);
+        const opened = jest.fn();
+        listing.onItemOpened.connect(opened);
+        try {
+          await model.refresh();
+          const [folder] = Array.from(model.items());
+          listing['handleOpen'](folder, withoutKernel);
+          expect(manager.openOrReveal).not.toHaveBeenCalled();
+          expect(toggle).toHaveBeenCalledTimes(1);
+          expect(toggle).toHaveBeenCalledWith('my-folder');
+          expect(opened).toHaveBeenCalledTimes(1);
+          expect(opened).toHaveBeenCalledWith(listing, folder);
+        } finally {
+          listing.dispose();
+          model.dispose();
         }
-      } as any;
-      const listing = new DirTreeListing({ model: mockModel });
-      (listing as any).handleOpen({
-        name: 'my-folder',
-        path: 'my-folder',
-        type: 'directory'
-      });
-      expect(toggleMock).toHaveBeenCalledWith('my-folder');
-    });
+      }
+    );
   });
 
   describe('FilterFileTreeBrowserModel', () => {

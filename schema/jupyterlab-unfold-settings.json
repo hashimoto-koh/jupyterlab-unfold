@@ -18,7 +18,7 @@
     "openWithoutKernelModifier": {
       "type": "string",
       "title": "Open Without Kernel Modifier",
-      "description": "Hold exactly these keys and left-click a notebook to open it without starting or reusing a kernel. This overrides selection for that shortcut. Existing tabs keep their kernel. Select None to disable.",
+      "description": "Hold exactly these keys and left-click a notebook to open it without starting or reusing a kernel. This overrides selection for that shortcut. Existing tabs keep their kernel. On macOS, Ctrl and Ctrl+Alt are reserved for the context menu. Select None to disable.",
       "enum": ["None", "Alt", "Ctrl", "Shift", "Meta", "Ctrl+Alt", "Alt+Shift"],
       "default": "None"
     }

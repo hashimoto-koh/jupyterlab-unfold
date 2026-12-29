@@ -103,9 +103,9 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
       const updateSettings = () => {
         widget.listing.singleClickToUnfold = setting.get('singleClickToUnfold')
           .composite as boolean;
-        widget.listing.openWithoutKernelModifier = setting.get(
+        widget.listing.openWithoutKernelModifier = (setting.get(
           'openWithoutKernelModifier'
-        ).composite as DirTreeListing.OpenWithoutKernelModifier;
+        ).composite ?? 'None') as DirTreeListing.OpenWithoutKernelModifier;
       };
       updateSettings();
       setting.changed.connect(updateSettings, widget);

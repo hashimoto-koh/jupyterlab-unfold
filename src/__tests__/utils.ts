@@ -103,7 +103,7 @@ export function createModel(
     },
     registry: { getFileTypeForModel: () => undefined },
     activateRequested: new Signal<any, any>(owner),
-    openOrReveal: jest.fn(),
+    openOrReveal: jest.fn().mockReturnValue({}),
     rename: jest.fn(async (oldPath: string, newPath: string) => {
       renamed.push([oldPath, newPath]);
       const [oldDir, oldName] = split(oldPath);
