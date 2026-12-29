@@ -40,12 +40,12 @@ Example for the Unfold settings JSON
 To install this fork directly from GitHub, execute:
 
 ```bash
-pip install "git+https://github.com/hashimoto-koh/jupyterlab-unfold.git@v0.3.4+1"
+python -m pip install --upgrade "git+https://github.com/hashimoto-koh/jupyterlab-unfold.git@v0.3.4+2"
 ```
 
 Node.js is required to build the extension.
 
-The versions of this fork are `<upstream version>+<fork version>`: `0.3.4+1` is the first version of the fork based on the upstream version 0.3.4. To install the latest changes, omit `@v0.3.4+1`.
+This fork uses `<upstream version>+<fork version>`. Version `0.3.4+2` adds **Open Without Kernel Modifier**. To install the latest changes, omit `@v0.3.4+2`.
 
 ## Uninstall
 
