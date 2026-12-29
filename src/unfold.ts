@@ -102,6 +102,15 @@ export namespace FileTreeBrowser {
  * The namespace for the `DirTreeListing` class statics.
  */
 export namespace DirTreeListing {
+  export type OpenWithoutKernelModifier =
+    | 'None'
+    | 'Alt'
+    | 'Ctrl'
+    | 'Shift'
+    | 'Meta'
+    | 'Ctrl+Alt'
+    | 'Alt+Shift';
+
   /**
    * An options object for initializing a file tree listing widget.
    */
@@ -366,6 +375,8 @@ export class DirTreeListing extends DirListing {
     this._singleClickToUnfold = value;
   }
 
+  openWithoutKernelModifier: DirTreeListing.OpenWithoutKernelModifier = 'None';
+
   private _dummyHeader = document.createElement('div');
 
   get headerNode(): HTMLElement {
@@ -535,8 +546,50 @@ export class DirTreeListing extends DirListing {
     ElementExt.scrollIntoViewIfNeeded(this.contentNode, this._items[index]);
   }
 
+  private _matchesOpenShortcut(event: MouseEvent): boolean {
+    if (event.button !== 0 || this.openWithoutKernelModifier === 'None') {
+      return false;
+    }
+    const keys = [
+      event.ctrlKey && 'Ctrl',
+      event.altKey && 'Alt',
+      event.shiftKey && 'Shift',
+      event.metaKey && 'Meta'
+    ];
+    return keys.filter(Boolean).join('+') === this.openWithoutKernelModifier;
+  }
+
+  protected handleFileSelect(event: MouseEvent): void {
+    // DirListing selects on mousedown. Skip only selection so a drag can
+    // still start, and wait for a click on the same notebook before opening.
+    this._pendingNotebookPath = undefined;
+    if (this._matchesOpenShortcut(event)) {
+      const entry = this.modelForClick(event);
+      if (entry?.type === 'notebook') {
+        this._pendingNotebookPath = entry.path;
+        return;
+      }
+    }
+    super.handleFileSelect(event);
+  }
+
   private _eventClick(event: MouseEvent): void {
     const entry = this.modelForClick(event);
+    const pendingPath = this._pendingNotebookPath;
+    this._pendingNotebookPath = undefined;
+
+    if (
+      entry?.type === 'notebook' &&
+      entry.path === pendingPath &&
+      this._matchesOpenShortcut(event)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.detail < 2) {
+        this.handleOpen(entry, true);
+      }
+      return;
+    }
 
     if (entry) {
       if (entry.type === 'directory') {
@@ -581,11 +634,23 @@ export class DirTreeListing extends DirListing {
     }
   }
 
-  protected handleOpen(item: Contents.IModel): void {
+  protected handleOpen(item: Contents.IModel, withoutKernel = false): void {
     // @ts-ignore
     this._onItemOpened.emit(item);
     if (item.type === 'directory') {
       void this._toggle(item.path);
+    } else if (withoutKernel) {
+      // Match JupyterLab's Open With → Notebook (no kernel) for this path only.
+      this.model.manager.openOrReveal(
+        item.path,
+        'Notebook',
+        undefined,
+        undefined,
+        {
+          shouldStart: false,
+          shouldReuse: false
+        }
+      );
     } else {
       const path = item.path;
       // @ts-ignore
@@ -800,6 +865,7 @@ export class DirTreeListing extends DirListing {
         this._eventDblClick(event as MouseEvent);
         break;
       case 'lm-dragenter':
+        this._pendingNotebookPath = undefined;
         this._eventDragEnter(event as IDragEvent);
         break;
       case 'lm-dragover':
@@ -819,6 +885,7 @@ export class DirTreeListing extends DirListing {
   }
 
   private _singleClickToUnfold = true;
+  private _pendingNotebookPath: string | undefined;
 }
 
 /**

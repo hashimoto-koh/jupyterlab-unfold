@@ -20,6 +20,14 @@ describe('jupyterlab-unfold', () => {
       expect(schema.properties.singleClickToUnfold.type).toEqual('boolean');
       expect(schema.properties.singleClickToUnfold.default).toEqual(true);
     });
+
+    it('should offer an opt-in shortcut to open without a kernel', () => {
+      expect(schema.properties.openWithoutKernelModifier).toMatchObject({
+        type: 'string',
+        default: 'None',
+        enum: ['None', 'Alt', 'Ctrl', 'Shift', 'Meta', 'Ctrl+Alt', 'Alt+Shift']
+      });
+    });
   });
 
   describe('FileTreeRenderer Column Ordering', () => {

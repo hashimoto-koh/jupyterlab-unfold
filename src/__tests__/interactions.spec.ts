@@ -101,6 +101,90 @@ describe('Interactions with the tree', () => {
     });
   });
 
+  describe('open without a kernel', () => {
+    const tree = () => ({
+      '': ['a/', 'b.ipynb', 'c.txt'],
+      a: ['b.ipynb']
+    });
+
+    it.each<[DirTreeListing.OpenWithoutKernelModifier, MouseEventInit]>([
+      ['Alt', { altKey: true }],
+      ['Ctrl', { ctrlKey: true }],
+      ['Shift', { shiftKey: true }],
+      ['Meta', { metaKey: true }],
+      ['Ctrl+Alt', { ctrlKey: true, altKey: true }],
+      ['Alt+Shift', { altKey: true, shiftKey: true }]
+    ])(
+      'should open only the clicked notebook with %s',
+      async (key, options) => {
+        const { manager } = await create(tree(), ['a']);
+        await click(row('b.ipynb'));
+        await click(row('c.txt'), { ctrlKey: true });
+        listing.openWithoutKernelModifier = key;
+        const opened = jest.fn();
+        listing.onItemOpened.connect(opened);
+        await click(row('a/b.ipynb'), { ...options, detail: 1 });
+        await click(row('a/b.ipynb'), { ...options, detail: 2 });
+        doubleClick(row('a/b.ipynb'), options);
+        expect(selected()).toEqual(['b.ipynb', 'c.txt']);
+        expect(opened).toHaveBeenCalledTimes(1);
+        expect(manager.openOrReveal).toHaveBeenCalledTimes(1);
+        expect(manager.openOrReveal).toHaveBeenCalledWith(
+          'a/b.ipynb',
+          'Notebook',
+          undefined,
+          undefined,
+          { shouldStart: false, shouldReuse: false }
+        );
+      }
+    );
+
+    it('should require an exact match and preserve normal file opening', async () => {
+      const { manager, model } = await create(tree());
+      const alt = { altKey: true };
+      const keys = { ...alt, ctrlKey: true };
+      await click(row('b.ipynb'), keys);
+      listing.openWithoutKernelModifier = 'Ctrl+Alt';
+      await click(row('b.ipynb'), alt);
+      await click(row('b.ipynb'), { ...keys, shiftKey: true });
+      await click(row('b.ipynb'), { ...keys, button: 2 });
+      await click(row('c.txt'), keys);
+      await click(row('a'), keys);
+      expect(model.isOpen('a')).toBe(false);
+      await click(row('b.ipynb'));
+      expect(manager.openOrReveal).not.toHaveBeenCalled();
+      doubleClick(row('b.ipynb'));
+      expect(manager.openOrReveal).toHaveBeenCalledWith('b.ipynb');
+
+      browser.singleClickNavigation = true;
+      await click(row('b.ipynb'), keys);
+      expect(manager.openOrReveal).toHaveBeenCalledTimes(2);
+      expect(manager.openOrReveal.mock.calls[1][1]).toBe('Notebook');
+      listing.openWithoutKernelModifier = 'None';
+      await click(row('b.ipynb'), keys);
+      await click(row('b.ipynb'));
+      expect(manager.openOrReveal).toHaveBeenCalledTimes(3);
+      expect(manager.openOrReveal).toHaveBeenLastCalledWith('b.ipynb');
+    });
+
+    it('should cancel the shortcut on drag or release over a different row', async () => {
+      const { manager } = await create(tree(), ['a']);
+      listing.openWithoutKernelModifier = 'Alt';
+      const mouse = (type: string) =>
+        new MouseEvent(type, { bubbles: true, altKey: true });
+      row('b.ipynb').dispatchEvent(mouse('mousedown'));
+      row('a/b.ipynb').dispatchEvent(mouse('mouseup'));
+      row('a/b.ipynb').dispatchEvent(mouse('click'));
+      row('b.ipynb').dispatchEvent(mouse('mousedown'));
+      row('b.ipynb').dispatchEvent(
+        Object.assign(mouse('lm-dragenter'), { mimeData: new MimeData() })
+      );
+      row('b.ipynb').dispatchEvent(mouse('mouseup'));
+      row('b.ipynb').dispatchEvent(mouse('click'));
+      expect(manager.openOrReveal).not.toHaveBeenCalled();
+    });
+  });
+
   describe('drop', () => {
     function drop(paths: string[], target: string, ctrlKey = false) {
       const mimeData = new MimeData();

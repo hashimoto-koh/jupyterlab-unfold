@@ -18,6 +18,18 @@ The original upstream repository intentionally disables the display of `Last Mod
    - Fixes race conditions and icon/tree desynchronization when opening and collapsing directories.
 4. **Selection of the Current Document**:
    - When JupyterLab's standard `Navigate to current folder` File Browser setting is enabled, switching tabs also selects the document in the tree, without moving the focus or changing the side panel.
+5. **Open a Notebook Without a Kernel**
+   - In the Unfold settings, set **Open Without Kernel Modifier** to `Alt`, `Ctrl`, `Shift`, `Meta`, `Ctrl+Alt`, or `Alt+Shift`. The default `None` disables the shortcut. Changes take effect immediately in the tree.
+   - Hold exactly the selected keys and left-click a notebook to open it without starting a kernel or connecting to a running session. An already open notebook keeps its current connection.
+   - This gesture takes precedence over file selection for notebooks. Choose a different combination if your desktop intercepts it.
+
+Example for the Unfold settings JSON
+
+```json
+{
+  "openWithoutKernelModifier": "Alt"
+}
+```
 
 ## Requirements
 

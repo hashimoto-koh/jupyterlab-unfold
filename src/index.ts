@@ -23,7 +23,11 @@ import { ITranslator } from '@jupyterlab/translation';
 
 import { IStateDB } from '@jupyterlab/statedb';
 
-import { FileTreeBrowser, FilterFileTreeBrowserModel } from './unfold';
+import {
+  DirTreeListing,
+  FileTreeBrowser,
+  FilterFileTreeBrowserModel
+} from './unfold';
 
 const SETTINGS_ID = 'jupyterlab-unfold:jupyterlab-unfold-settings';
 
@@ -96,13 +100,15 @@ const fileBrowserFactory: JupyterFrontEndPlugin<IFileBrowserFactory> = {
         app
       });
 
-      widget.listing.singleClickToUnfold = setting.get('singleClickToUnfold')
-        .composite as boolean;
-
-      setting.changed.connect(() => {
+      const updateSettings = () => {
         widget.listing.singleClickToUnfold = setting.get('singleClickToUnfold')
           .composite as boolean;
-      });
+        widget.listing.openWithoutKernelModifier = setting.get(
+          'openWithoutKernelModifier'
+        ).composite as DirTreeListing.OpenWithoutKernelModifier;
+      };
+      updateSettings();
+      setting.changed.connect(updateSettings, widget);
 
       // JupyterLab only opens the directory of the current document when
       // "Navigate to current folder" is enabled: select the document too.
